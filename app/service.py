@@ -1,4 +1,4 @@
-"""业务逻辑：登记、试算、开单、退捐、额度释放。
+"""业务逻辑：登记、试算、开单、退捐、额度释放、捐赠证明。
 
 核心不变量：
 1. 赞助方可用额度 = 登记额度 - 未释放的出单单据占用的额度。
@@ -10,6 +10,10 @@
 6. 退捐只影响后续试算/开单，已开单据保留可查。
 7. 只有登记「某家已全数收回该单款项」才释放该家在该单上的额度；
    同一家在同一单上重复登记不重复释放。
+8. 捐赠证明只计捐款本金；一笔款项至多出现在一份有效证明上，
+   已退款项绝不出现在有效证明中（active_certificate_lines 主键强约束）。
+9. 证明内任一款项退捐时，退捐、原证明作废、按原抬头换发新证明在同一事务生效；
+   任一步失败整体回滚，退捐与证明状态照旧。
 """
 
 from __future__ import annotations
@@ -148,6 +152,11 @@ class MatchingService:
         voucher = conn.execute(
             "SELECT id FROM vouchers WHERE donation_id = ?", (donation_id,)
         ).fetchone()
+        active_cert = conn.execute(
+            "SELECT certificate_id FROM active_certificate_lines "
+            "WHERE donation_id = ?",
+            (donation_id,),
+        ).fetchone()
         if row["refunded_at"] is not None:
             status = "已退捐"
         elif voucher is not None:
@@ -164,6 +173,9 @@ class MatchingService:
             "refunded_at": row["refunded_at"],
             "refund_reason": row["refund_reason"],
             "voucher_id": voucher["id"] if voucher else None,
+            "certificate_id": (
+                active_cert["certificate_id"] if active_cert else None
+            ),
         }
 
     def list_donations(self) -> List[dict]:
@@ -464,11 +476,23 @@ class MatchingService:
                 raise ApiError(404, "捐款不存在")
             if donation["refunded_at"] is not None:
                 raise ApiError(409, "该捐款已退捐，请勿重复登记")
+            now = _now()
             conn.execute(
                 "UPDATE donations SET refunded_at = ?, refund_reason = ? "
                 "WHERE id = ?",
-                (_now(), reason, donation_id),
+                (now, reason, donation_id),
             )
+            # 该笔若在有效证明上：同一事务内作废原证明并按原抬头换发。
+            # 任何一步失败整体回滚，退捐与证明状态照旧。
+            active = conn.execute(
+                "SELECT certificate_id FROM active_certificate_lines "
+                "WHERE donation_id = ?",
+                (donation_id,),
+            ).fetchone()
+            if active is not None:
+                self._void_and_reissue_certificate(
+                    conn, active["certificate_id"], now
+                )
             # 退捐改变了待配捐款集合，旧试算作废。
             bump_state_version(conn)
             return self._donation_out(conn, donation_id)
@@ -519,3 +543,210 @@ class MatchingService:
                 "released_at": now,
                 "sponsor_available_cents": self._sponsor_available(conn, sponsor_id),
             }
+
+    # ---------- 捐赠证明 ----------
+
+    def _current_certificate_id(
+        self, conn: sqlite3.Connection, certificate_id: int
+    ) -> Optional[int]:
+        """沿换发链走到头：链头是有效证明则返回其编号，否则 None。"""
+
+        seen = set()
+        current = certificate_id
+        while current not in seen:
+            seen.add(current)
+            row = conn.execute(
+                "SELECT status, replaced_by_id FROM certificates WHERE id = ?",
+                (current,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] == "valid":
+                return current
+            if row["replaced_by_id"] is None:
+                return None
+            current = row["replaced_by_id"]
+        return None  # 链异常成环时视为无有效证明
+
+    def _certificate_out(self, conn: sqlite3.Connection, certificate_id: int) -> dict:
+        row = conn.execute(
+            "SELECT * FROM certificates WHERE id = ?", (certificate_id,)
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "捐赠证明不存在")
+        line_rows = conn.execute(
+            "SELECT cl.*, d.refunded_at FROM certificate_lines cl "
+            "JOIN donations d ON d.id = cl.donation_id "
+            "WHERE cl.certificate_id = ? ORDER BY cl.id",
+            (certificate_id,),
+        ).fetchall()
+        lines = [
+            {
+                "donation_id": lr["donation_id"],
+                "donor_name": lr["donor_name"],
+                "project": lr["project"],
+                "amount_cents": lr["amount_cents"],
+                "refunded": lr["refunded_at"] is not None,
+                "refunded_at": lr["refunded_at"],
+            }
+            for lr in line_rows
+        ]
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "status": row["status"],
+            "total_cents": row["total_cents"],
+            "created_at": row["created_at"],
+            "voided_at": row["voided_at"],
+            "replaces_id": row["replaces_id"],
+            "replaced_by_id": row["replaced_by_id"],
+            "current_certificate_id": self._current_certificate_id(
+                conn, certificate_id
+            ),
+            "lines": lines,
+        }
+
+    def issue_certificate(self, donation_ids: List[int], title: str) -> dict:
+        """合开捐赠证明：只计捐款本金。
+
+        所选款项有一笔已退或已列在有效证明上，整份申请拒绝（不落任何数据）。
+        """
+        ids = list(dict.fromkeys(donation_ids))
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM donations WHERE id IN (%s)" % ",".join("?" * len(ids)),
+                ids,
+            ).fetchall()
+            by_id = {r["id"]: r for r in rows}
+            missing = [i for i in ids if i not in by_id]
+            if missing:
+                raise ApiError(404, f"捐款不存在: {missing}")
+            refunded = [i for i in ids if by_id[i]["refunded_at"] is not None]
+            if refunded:
+                raise ApiError(
+                    409, f"所选款项含已退捐 {refunded}，整份申请拒绝"
+                )
+            taken = conn.execute(
+                "SELECT donation_id, certificate_id FROM active_certificate_lines "
+                "WHERE donation_id IN (%s)" % ",".join("?" * len(ids)),
+                ids,
+            ).fetchall()
+            if taken:
+                conflict = [t["donation_id"] for t in taken]
+                raise ApiError(
+                    409,
+                    f"所选款项 {conflict} 已列在有效证明上，整份申请拒绝",
+                )
+
+            total = sum(by_id[i]["amount_cents"] for i in ids)
+            now = _now()
+            cur = conn.execute(
+                "INSERT INTO certificates(title, total_cents, status, created_at) "
+                "VALUES (?, ?, 'valid', ?)",
+                (title, total, now),
+            )
+            certificate_id = int(cur.lastrowid)
+            try:
+                for i in ids:
+                    d = by_id[i]
+                    conn.execute(
+                        "INSERT INTO certificate_lines(certificate_id, donation_id, "
+                        "donor_name, project, amount_cents) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            certificate_id,
+                            i,
+                            d["donor_name"],
+                            d["project"],
+                            d["amount_cents"],
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO active_certificate_lines"
+                        "(donation_id, certificate_id) VALUES (?, ?)",
+                        (i, certificate_id),
+                    )
+            except sqlite3.IntegrityError:
+                # 并发下另一事务抢先占了某笔款项：整份拒绝。
+                raise ApiError(
+                    409, "所选款项已列在有效证明上，整份申请拒绝"
+                )
+            return self._certificate_out(conn, certificate_id)
+
+    def get_certificate(self, certificate_id: int) -> dict:
+        with self.db.tx() as conn:
+            return self._certificate_out(conn, certificate_id)
+
+    def list_certificates(self) -> List[dict]:
+        with self.db.tx() as conn:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM certificates ORDER BY id"
+                ).fetchall()
+            ]
+            return [self._certificate_out(conn, i) for i in ids]
+
+    def _void_and_reissue_certificate(
+        self, conn: sqlite3.Connection, certificate_id: int, now: str
+    ) -> Optional[int]:
+        """作废有效证明；仍有未退款项时按原抬头换发新编号证明。
+
+        与触发它的退捐在同一事务内生效。返回新证明编号，无剩余款项时返回 None。
+        """
+
+        cert = conn.execute(
+            "SELECT * FROM certificates WHERE id = ? AND status = 'valid'",
+            (certificate_id,),
+        ).fetchone()
+        if cert is None:
+            return None  # 已作废，无需重复处理
+        conn.execute(
+            "UPDATE certificates SET status = 'void', voided_at = ? WHERE id = ?",
+            (now, certificate_id),
+        )
+        conn.execute(
+            "DELETE FROM active_certificate_lines WHERE certificate_id = ?",
+            (certificate_id,),
+        )
+
+        remaining = conn.execute(
+            "SELECT cl.donation_id, cl.donor_name, cl.project, cl.amount_cents "
+            "FROM certificate_lines cl "
+            "JOIN donations d ON d.id = cl.donation_id "
+            "WHERE cl.certificate_id = ? AND d.refunded_at IS NULL "
+            "ORDER BY cl.id",
+            (certificate_id,),
+        ).fetchall()
+        if not remaining:
+            return None  # 款项退完，无有效证明
+
+        total = sum(r["amount_cents"] for r in remaining)
+        cur = conn.execute(
+            "INSERT INTO certificates(title, total_cents, status, created_at, "
+            "replaces_id) VALUES (?, ?, 'valid', ?, ?)",
+            (cert["title"], total, now, certificate_id),
+        )
+        new_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE certificates SET replaced_by_id = ? WHERE id = ?",
+            (new_id, certificate_id),
+        )
+        for r in remaining:
+            conn.execute(
+                "INSERT INTO certificate_lines(certificate_id, donation_id, "
+                "donor_name, project, amount_cents) VALUES (?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    r["donation_id"],
+                    r["donor_name"],
+                    r["project"],
+                    r["amount_cents"],
+                ),
+            )
+            conn.execute(
+                "INSERT INTO active_certificate_lines"
+                "(donation_id, certificate_id) VALUES (?, ?)",
+                (r["donation_id"], new_id),
+            )
+        return new_id

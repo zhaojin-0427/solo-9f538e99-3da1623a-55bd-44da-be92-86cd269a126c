@@ -67,10 +67,44 @@ CREATE TABLE IF NOT EXISTS voucher_lines (
     UNIQUE (voucher_id, sponsor_id)
 );
 
+-- 捐赠证明：几笔捐款合开一份，只计捐款本金。
+CREATE TABLE IF NOT EXISTS certificates (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    title          TEXT NOT NULL,
+    total_cents    INTEGER NOT NULL CHECK (total_cents > 0),
+    status         TEXT NOT NULL DEFAULT 'valid'
+                   CHECK (status IN ('valid', 'void')),
+    created_at     TEXT NOT NULL,
+    voided_at      TEXT,
+    replaces_id    INTEGER REFERENCES certificates(id),
+    replaced_by_id INTEGER REFERENCES certificates(id)
+);
+
+-- 证明明细：开具时的快照，作废后仍原样可查。
+CREATE TABLE IF NOT EXISTS certificate_lines (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    certificate_id INTEGER NOT NULL REFERENCES certificates(id),
+    donation_id    INTEGER NOT NULL REFERENCES donations(id),
+    donor_name     TEXT NOT NULL,
+    project        TEXT NOT NULL,
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+    UNIQUE (certificate_id, donation_id)
+);
+
+-- 当前有效证明的款项投影：主键强约束「一笔款项至多出现在一份有效证明上」。
+CREATE TABLE IF NOT EXISTS active_certificate_lines (
+    donation_id    INTEGER PRIMARY KEY REFERENCES donations(id),
+    certificate_id INTEGER NOT NULL REFERENCES certificates(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sponsor_projects_project
     ON sponsor_projects(project);
 CREATE INDEX IF NOT EXISTS idx_voucher_lines_sponsor
     ON voucher_lines(sponsor_id, released_at);
+CREATE INDEX IF NOT EXISTS idx_certificate_lines_donation
+    ON certificate_lines(donation_id);
+CREATE INDEX IF NOT EXISTS idx_active_certificate_lines_cert
+    ON active_certificate_lines(certificate_id);
 """
 
 

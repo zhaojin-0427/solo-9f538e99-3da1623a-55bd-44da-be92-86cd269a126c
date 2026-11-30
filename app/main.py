@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from .db import Database
 from .schemas import (
+    CertificateCreate,
+    CertificateOut,
     DonationCreate,
     DonationOut,
     IssueVoucherRequest,
@@ -39,11 +41,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="公益配捐单场 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "一笔公益捐款由多家赞助方共同配捐。金额一律以整数分记。\n\n"
         "流程：登记赞助额度/可配项目 -> 登记捐款 -> 试算 -> 凭试算开汇款单 "
-        "-> 退捐 / 登记赞助方收回款项并释放额度。"
+        "-> 退捐 / 登记赞助方收回款项并释放额度。\n\n"
+        "捐赠证明：财务核实几笔捐款属于同一捐赠人后，提交捐款编号与抬头合开一份"
+        "只计捐款本金的证明；证明内款项退捐时原证明作废并按原抬头换发新编号证明，"
+        "查任一旧号都能找到当前有效证明。"
     ),
     lifespan=lifespan,
 )
@@ -224,3 +229,43 @@ def release_sponsor(
     voucher_id: int, body: ReleaseRequest, request: Request
 ):
     return service(request).release_sponsor_line(voucher_id, body.sponsor_id)
+
+
+@app.post(
+    "/certificates",
+    response_model=CertificateOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["捐赠证明"],
+    summary="合开捐赠证明（只计捐款本金）",
+    description=(
+        "财务核实所选捐款属于同一捐赠人后，提交捐款编号列表与抬头合开一份证明。"
+        "所选款项有一笔已退捐或已列在有效证明上，整份申请拒绝（409）。"
+    ),
+)
+def issue_certificate(body: CertificateCreate, request: Request):
+    return service(request).issue_certificate(body.donation_ids, body.title)
+
+
+@app.get(
+    "/certificates",
+    response_model=list[CertificateOut],
+    tags=["捐赠证明"],
+    summary="列出捐赠证明（含已作废）",
+)
+def list_certificates(request: Request):
+    return service(request).list_certificates()
+
+
+@app.get(
+    "/certificates/{certificate_id}",
+    response_model=CertificateOut,
+    tags=["捐赠证明"],
+    summary="查看捐赠证明（旧号照查，可找到当前有效证明）",
+    description=(
+        "已作废的证明原号、明细、金额照查；"
+        "current_certificate_id 沿换发链指向当前有效证明，"
+        "款项退完时为 null（无有效证明）。"
+    ),
+)
+def get_certificate(certificate_id: int, request: Request):
+    return service(request).get_certificate(certificate_id)

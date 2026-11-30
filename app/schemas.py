@@ -93,6 +93,9 @@ class DonationOut(BaseModel):
     refunded_at: Optional[str] = None
     refund_reason: Optional[str] = None
     voucher_id: Optional[int] = None
+    certificate_id: Optional[int] = Field(
+        default=None, description="当前包含该笔的有效捐赠证明编号，无则 null"
+    )
 
 
 class TrialLineOut(BaseModel):
@@ -166,6 +169,53 @@ class ReleaseOut(BaseModel):
     already_released: bool
     released_at: Optional[str] = None
     sponsor_available_cents: int
+
+
+class CertificateCreate(BaseModel):
+    donation_ids: List[int] = Field(
+        ..., min_length=1, description="合开的捐款编号列表（同一捐赠人）"
+    )
+    title: str = Field(..., max_length=120, description="证明抬头")
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v: str) -> str:
+        return _clean_name(v)
+
+    @field_validator("donation_ids")
+    @classmethod
+    def _ids(cls, v: List[int]) -> List[int]:
+        # 去重保序：同一笔重复提交不影响合开结果。
+        return list(dict.fromkeys(v))
+
+
+class CertificateLineOut(BaseModel):
+    donation_id: int
+    donor_name: str
+    project: str
+    amount_cents: int = Field(description="捐款本金（分）")
+    refunded: bool
+    refunded_at: Optional[str] = None
+
+
+class CertificateOut(BaseModel):
+    id: int
+    title: str
+    status: str = Field(description="valid 有效 / void 已作废")
+    total_cents: int = Field(description="证明金额：明细捐款本金合计（分）")
+    created_at: str
+    voided_at: Optional[str] = None
+    replaces_id: Optional[int] = Field(
+        default=None, description="本证明换发自哪一份旧证明"
+    )
+    replaced_by_id: Optional[int] = Field(
+        default=None, description="本证明作废后换发的新证明编号"
+    )
+    current_certificate_id: Optional[int] = Field(
+        default=None,
+        description="沿换发链找到的当前有效证明编号；无有效证明时为 null",
+    )
+    lines: List[CertificateLineOut]
 
 
 class MessageOut(BaseModel):
